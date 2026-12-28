@@ -682,7 +682,30 @@ let loanSyncQueue=Promise.resolve();
 function uploadLoans(){if(!token)return;const snapshot=JSON.parse(JSON.stringify(loanRecords));loanSyncQueue=loanSyncQueue.then(()=>sb('/auth/v1/user',{method:'PUT',body:{data:{budget_loans:snapshot,budget_loan_groups:[...loanGroups]}}})).catch(e=>console.warn('대출 동기화 실패',e));return loanSyncQueue}
 async function downloadLoans(){if(!token)return;try{const user=await sb('/auth/v1/user');if(Array.isArray(user.user_metadata?.budget_loans)){loanRecords=user.user_metadata.budget_loans;if(Array.isArray(user.user_metadata.budget_loan_groups))loanGroups=user.user_metadata.budget_loan_groups;storeLoanGroups();storeLoans()}}catch(e){console.warn('대출 불러오기 실패',e)}}
 window.budgetLoanAPI={list:()=>loanRecords.slice(),save(record){const index=loanRecords.findIndex(x=>x.id===record.id);if(index<0)loanRecords.push(record);else loanRecords[index]=record;storeLoans();uploadLoans()},remove(id){loanRecords=loanRecords.filter(x=>x.id!==id);storeLoans();uploadLoans()},groups:()=>loanGroups.slice(),addGroup(name){if(!name||loanGroups.includes(name))return;loanGroups.push(name);storeLoanGroups();uploadLoans()},renameGroup(oldName,newName){if(!newName||loanGroups.includes(newName))return;loanGroups=loanGroups.map(g=>g===oldName?newName:g);loanRecords.forEach(x=>{if((x.group||'미분류')===oldName)x.group=newName});storeLoanGroups();storeLoans();uploadLoans()},deleteGroup(name){if(name==='미분류')return;loanGroups=loanGroups.filter(g=>g!==name);loanRecords.forEach(x=>{if(x.group===name)x.group='미분류'});storeLoanGroups();storeLoans();uploadLoans()}};
-async function remoteRead(){if(!token)return;try{let [entries,repeats]=await Promise.all([sb('/rest/v1/budget_entries?select=*&order=date.asc'),sb('/rest/v1/budget_repeats?select=*')]);let remote={entries:entries.map(x=>({id:x.id,date:x.date,kind:x.kind,amount:x.amount,category:x.category,person:x.person,memo:x.memo})),repeats:repeats.map(x=>({id:x.id,name:x.name,amount:x.amount,day:x.day,category:x.category,person:x.person,start:x.start_month}))};data=remote;await downloadFixedGroups();await downloadLoans();save();render();cloudStatus('공유 연결됨 · 최근 동기화 '+new Date().toLocaleTimeString('ko-KR'))}catch(e){cloudStatus('동기화 실패: '+e.message)}}
+function mergeSyncChanges(base,local,remote){
+ const mergeList=(before,current,server)=>{
+  const b=new Map((before||[]).map(x=>[x.id,x])),c=new Map((current||[]).map(x=>[x.id,x])),out=new Map((server||[]).map(x=>[x.id,x]));
+  for(const [id,item] of c){if(JSON.stringify(item)!==JSON.stringify(b.get(id)))out.set(id,item)}
+  for(const item of (before||[])){if(!c.has(item.id))out.delete(item.id)}
+  return [...out.values()];
+ };
+ return {entries:mergeList(base.entries,local.entries,remote.entries),repeats:mergeList(base.repeats,local.repeats,remote.repeats)};
+}
+async function remoteRead(){
+ if(!token)return;
+ try{
+  let [entries,repeats]=await Promise.all([sb('/rest/v1/budget_entries?select=*&order=date.asc'),sb('/rest/v1/budget_repeats?select=*')]);
+  let remote={entries:entries.map(x=>({id:x.id,date:x.date,kind:x.kind,amount:x.amount,category:x.category,person:x.person,memo:x.memo})),repeats:repeats.map(x=>({id:x.id,name:x.name,amount:x.amount,day:x.day,category:x.category,person:x.person,start:x.start_month}))};
+  const base=JSON.parse(JSON.stringify(lastSynced||{entries:[],repeats:[]}));
+  const local=JSON.parse(JSON.stringify(data));
+  const merged=mergeSyncChanges(base,local,remote);
+  if(JSON.stringify(merged)!==JSON.stringify(remote))await pushDiff(remote,merged);
+  data=merged;
+  lastSynced=JSON.parse(JSON.stringify(merged));
+  await downloadFixedGroups();await downloadLoans();save();render();
+  cloudStatus('공유 연결됨 · 최근 동기화 '+new Date().toLocaleTimeString('ko-KR'));
+ }catch(e){cloudStatus('동기화 실패: '+e.message)}
+}
 async function pushDiff(previous,next){let prevE=new Map(previous.entries.map(x=>[x.id,x])),prevR=new Map(previous.repeats.map(x=>[x.id,x]));let eChanged=next.entries.filter(x=>JSON.stringify(x)!==JSON.stringify(prevE.get(x.id))),rChanged=next.repeats.filter(x=>JSON.stringify(x)!==JSON.stringify(prevR.get(x.id)));let eDeleted=previous.entries.filter(x=>!next.entries.some(y=>y.id===x.id)),rDeleted=previous.repeats.filter(x=>!next.repeats.some(y=>y.id===x.id));for(const x of eChanged)await sb('/rest/v1/budget_entries?on_conflict=id',{method:'POST',prefer:'resolution=merge-duplicates',body:{id:x.id,date:x.date,kind:x.kind,amount:x.amount,category:x.category,person:x.person,memo:x.memo}});for(const x of rChanged)await sb('/rest/v1/budget_repeats?on_conflict=id',{method:'POST',prefer:'resolution=merge-duplicates',body:{id:x.id,name:x.name,amount:x.amount,day:x.day,category:x.category,person:x.person,start_month:x.start}});for(const x of eDeleted)await sb('/rest/v1/budget_entries?id=eq.'+encodeURIComponent(x.id),{method:'DELETE'});for(const x of rDeleted)await sb('/rest/v1/budget_repeats?id=eq.'+encodeURIComponent(x.id),{method:'DELETE'})}
 let lastSynced=JSON.parse(JSON.stringify(data));
 function syncPush(){if(!token)return;let snapshot=JSON.parse(JSON.stringify(data));cloudQueue=cloudQueue.then(async()=>{await pushDiff(lastSynced,snapshot);lastSynced=snapshot;await uploadFixedGroups();await remoteRead()}).catch(e=>cloudStatus('저장 실패: '+e.message+' · 내보내기로 백업해 주세요'))}
